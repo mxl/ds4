@@ -33,7 +33,11 @@ typedef struct {
     int ctx;
     int warmup;
     int measured;
+    uint32_t prefill_chunk;
+    uint32_t ssd_streaming_cache_experts;
+    uint64_t ssd_streaming_cache_bytes;
     bool include_selection;
+    bool ssd_streaming;
     decode_schedule control;
     decode_schedule candidate;
 } bench_config;
@@ -53,7 +57,11 @@ static void usage(FILE *fp, const char *argv0) {
             "  --candidate-first N    candidate first split (default: 1; control with --candidate-env)\n"
             "  --candidate-second N   candidate second split (default: 32; control with --candidate-env)\n"
             "  --candidate-env NAME   unset NAME for control, set NAME=1 for candidate\n"
-            "  --include-selection    include one non-EOS argmax in each timed step\n",
+            "  --include-selection    include one non-EOS argmax in each timed step\n"
+            "  --ssd-streaming        use SSD-backed model streaming (default: resident)\n"
+            "  --ssd-streaming-cache-experts N|NGB\n"
+            "                         exact expert count or routed memory budget\n"
+            "  --prefill-chunk N      graph prefill chunk size (default: 4096)\n",
             argv0);
 }
 
@@ -91,6 +99,7 @@ static bench_config parse_options(int argc, char **argv) {
         .ctx = DEFAULT_CTX,
         .warmup = DEFAULT_WARMUP,
         .measured = DEFAULT_MEASURED,
+        .prefill_chunk = 4096,
         .include_selection = false,
         .control = {.first = 2, .second = 32},
         .candidate = {.first = 1, .second = 32},
@@ -111,6 +120,22 @@ static bench_config parse_options(int argc, char **argv) {
             cfg.candidate_env = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--include-selection")) {
             cfg.include_selection = true;
+        } else if (!strcmp(arg, "--ssd-streaming")) {
+            cfg.ssd_streaming = true;
+        } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
+            if (!ds4_parse_streaming_cache_experts_arg(
+                    need_arg(&i, argc, argv, arg),
+                    &cfg.ssd_streaming_cache_experts,
+                    &cfg.ssd_streaming_cache_bytes)) {
+                fprintf(stderr,
+                        "metal-decode-schedule-bench: "
+                        "--ssd-streaming-cache-experts must be a positive "
+                        "count or <number>GB\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--prefill-chunk")) {
+            cfg.prefill_chunk = (uint32_t)parse_int_arg(
+                need_arg(&i, argc, argv, arg), arg, 1);
         } else if (!strcmp(arg, "--prefix-tokens")) {
             cfg.prefix_tokens =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg, 1);
@@ -143,6 +168,15 @@ static bench_config parse_options(int argc, char **argv) {
             usage(stderr, argv[0]);
             exit(2);
         }
+    }
+
+    if (!cfg.ssd_streaming &&
+        (cfg.ssd_streaming_cache_experts != 0 ||
+         cfg.ssd_streaming_cache_bytes != 0)) {
+        fprintf(stderr,
+                "metal-decode-schedule-bench: "
+                "--ssd-streaming-cache-experts requires --ssd-streaming\n");
+        exit(2);
     }
 
     /*
@@ -371,9 +405,12 @@ int main(int argc, char **argv) {
         .model_path = cfg.model_path,
         .backend = DS4_BACKEND_METAL,
         .context_size = cfg.ctx,
-        .prefill_chunk = 4096,
+        .prefill_chunk = cfg.prefill_chunk,
+        .ssd_streaming_cache_experts = cfg.ssd_streaming_cache_experts,
+        .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
         .power_percent = 100,
-        .warm_weights = true,
+        .warm_weights = !cfg.ssd_streaming,
+        .ssd_streaming = cfg.ssd_streaming,
     };
     ds4_engine *engine = NULL;
     ds4_session *sessions[VARIANT_COUNT] = {0};
@@ -439,7 +476,8 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "metal-decode-schedule-bench: model=%s prompt=%s prefix=%d "
             "ctx=%d warmup=%d measured=%d control=%d/%d candidate=%d/%d "
-            "candidate_env=%s include_selection=%s\n",
+            "candidate_env=%s include_selection=%s ssd_streaming=%s "
+            "cache_experts=%u cache_bytes=%llu prefill_chunk=%u\n",
             cfg.model_path,
             cfg.prompt_path,
             cfg.prefix_tokens,
@@ -451,7 +489,11 @@ int main(int argc, char **argv) {
             cfg.candidate.first,
             cfg.candidate.second,
             cfg.candidate_env ? cfg.candidate_env : "(none)",
-            cfg.include_selection ? "yes" : "no");
+            cfg.include_selection ? "yes" : "no",
+            cfg.ssd_streaming ? "yes" : "no",
+            cfg.ssd_streaming_cache_experts,
+            (unsigned long long)cfg.ssd_streaming_cache_bytes,
+            cfg.prefill_chunk);
 
     const int eos = ds4_token_eos(engine);
     const int total_steps = cfg.warmup + cfg.measured;

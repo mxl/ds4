@@ -229,13 +229,23 @@ The support file can be used with the 0731 Flash `ds4f-q2`, `ds4f-q2-q4`, and
 and must not be paired with an older Flash model. For now **DeepSeek V4 PRO**
 is not supported. On Metal, the main model may be resident or use
 `--ssd-streaming`; the support model still adds its own weights and runtime
-state to the memory requirement. DSpark replaces the legacy one-stage MTP
-support model for that run rather than stacking with it.
+state to the memory requirement. SSD-streamed base plus resident-style DSpark
+support execution is still experimental and additionally requires
+`DS4_ENABLE_EXPERIMENTAL_SSD_DSPARK=1`. DSpark replaces the legacy one-stage
+MTP support model for that run rather than stacking with it.
 
 Run it with greedy decoding:
 
 ```sh
 ./ds4 -m ds4flash.gguf \
+  --mtp gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf \
+  --dspark --temp 0
+```
+
+For the M1 Max SSD-streaming configuration:
+
+```sh
+DS4_ENABLE_EXPERIMENTAL_SSD_DSPARK=1 ./run-m1-max.sh \
   --mtp gguf/DeepSeek-V4-Flash-DSpark-support-0731.gguf \
   --dspark --temp 0
 ```
@@ -341,6 +351,27 @@ On 64GB MacBooks, start with the 2-bit Flash GGUF and a moderate expert cache:
   --ctx 32768 \
   --nothink
 ```
+
+Metal also has an experimental lossless IQ2_XXS expert-cache representation:
+
+```sh
+DS4_METAL_ENABLE_STREAMING_EXPERT_PREDECODE_IQ2=1 ./ds4 \
+  -m ./ds4flash.gguf \
+  --ssd-streaming \
+  --ssd-streaming-cache-experts 28GB \
+  --ctx 32768 \
+  --nothink
+```
+
+It expands only cached IQ2_XXS gate/up blocks from 66 to 70 bytes, replacing
+packed sign indices with exact sign masks while retaining the original grids,
+half scales, floating-point operation order, and raw Q2_K down matrices. This
+raises combined routed-expert cache storage by about 3.7%, so byte-based cache
+budgets hold fewer experts. Full-model M1 Max measurements did not show a
+repeatable throughput gain, so it remains disabled by default as an exact
+research/experimentation path. Set
+`DS4_METAL_DISABLE_STREAMING_EXPERT_PREDECODE_IQ2=1` to force the raw layout
+when a parent environment enables it.
 
 On 128GB MacBooks, PRO q2 streaming is experimental but usable for inspection
 and occasional work when you accept slow generation. Start with `--nothink`:

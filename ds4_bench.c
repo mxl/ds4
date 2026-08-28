@@ -32,6 +32,7 @@ typedef struct {
     const char *system;
     const char *csv_path;
     const char *expert_profile_path;
+    const char *mtp_path;
     const char *gpu_vram_arg;
     const char *gpu_devices_arg;
     ds4_backend backend;
@@ -57,6 +58,10 @@ typedef struct {
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
     bool cuda_tensor_parallel;
+    bool dspark;
+    bool dspark_strict;
+    bool dspark_confidence_threshold_set;
+    float dspark_confidence_threshold;
     bool show_output;
 } bench_config;
 
@@ -117,6 +122,16 @@ static double parse_double_arg(const char *s, const char *opt) {
     char *end = NULL;
     double v = strtod(s, &end);
     if (s[0] == '\0' || *end != '\0' || !isfinite(v)) {
+        fprintf(stderr, "ds4-bench: invalid value for %s: %s\n", opt, s);
+        exit(2);
+    }
+    return v;
+}
+
+static float parse_float_range(const char *s, const char *opt, float min, float max) {
+    char *end = NULL;
+    float v = strtof(s, &end);
+    if (s[0] == '\0' || *end != '\0' || !isfinite(v) || v < min || v > max) {
         fprintf(stderr, "ds4-bench: invalid value for %s: %s\n", opt, s);
         exit(2);
     }
@@ -236,6 +251,18 @@ static bench_config parse_options(int argc, char **argv) {
 
         if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
             c.model_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--mtp")) {
+            c.mtp_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--dspark")) {
+            c.dspark = true;
+        } else if (!strcmp(arg, "--dspark-confidence")) {
+            c.dspark = true;
+            c.dspark_confidence_threshold =
+                parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.dspark_confidence_threshold_set = true;
+        } else if (!strcmp(arg, "--dspark-strict")) {
+            c.dspark = true;
+            c.dspark_strict = true;
         } else if (!strcmp(arg, "--prompt-file")) {
             c.prompt_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--chat-prompt-file")) {
@@ -576,6 +603,7 @@ int main(int argc, char **argv) {
 
     ds4_engine_options opt = {
         .model_path = cfg.model_path,
+        .mtp_path = cfg.mtp_path,
         .backend = cfg.backend,
         .n_threads = cfg.threads,
         .context_size = cfg.ctx_alloc,
@@ -588,6 +616,10 @@ int main(int argc, char **argv) {
         .power_percent = cfg.power_percent,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
+        .dspark = cfg.dspark,
+        .dspark_strict = cfg.dspark_strict,
+        .dspark_confidence_threshold = cfg.dspark_confidence_threshold,
+        .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,
         .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
@@ -615,6 +647,12 @@ int main(int argc, char **argv) {
                 &engine, &opt, &gpu_cfg) != 0) return 1;
     } else if (ds4_engine_open(&engine, &opt) != 0) {
         return 1;
+    }
+    const bool speculative_argmax = ds4_engine_mtp_draft_tokens(engine) > 1;
+    if (speculative_argmax) {
+        fprintf(stderr,
+                "ds4-bench: note: speculative first-call may emit multiple tokens; "
+                "gen_first_ms times the full call and gen_steady_* excludes all tokens it emits\n");
     }
     log_context_memory(opt.backend,
                        cfg.ctx_alloc,
@@ -733,11 +771,13 @@ int main(int argc, char **argv) {
         double gen_first_sec = 0.0;
         double gen_steady_sec = 0.0;
         int gen_done = 0;
+        int gen_steady_tokens = 0;
+        bool first_gen_call = true;
         int *gen_token_buf = cfg.show_output && cfg.gen_tokens > 0
             ? malloc((size_t)cfg.gen_tokens * sizeof(gen_token_buf[0]))
             : NULL;
         int gen_token_count = 0;
-        for (int i = 0; i < cfg.gen_tokens; i++) {
+        while (gen_done < cfg.gen_tokens) {
             if (ds4_session_pos(session) + 1 >= ds4_session_ctx(session)) {
                 fprintf(stderr, "ds4-bench: generation would exceed allocated context at frontier %d\n", frontier);
                 rc = 1;
@@ -749,17 +789,57 @@ int main(int argc, char **argv) {
                 rc = 1;
                 break;
             }
+
+            int toks[17];
+            int ntok = 0;
             const double token_t0 = bench_now_sec();
-            if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
-                fprintf(stderr, "ds4-bench: decode at frontier %d failed: %s\n", frontier, err);
-                rc = 1;
-                break;
+            if (speculative_argmax) {
+                ntok = ds4_session_eval_speculative_argmax(
+                    session,
+                    token,
+                    cfg.gen_tokens - gen_done,
+                    eos,
+                    toks,
+                    (int)(sizeof(toks) / sizeof(toks[0])),
+                    err,
+                    sizeof(err));
+                if (ntok < 0) {
+                    fprintf(stderr, "ds4-bench: decode at frontier %d failed: %s\n", frontier, err);
+                    rc = 1;
+                    break;
+                }
+                if (ntok == 0) {
+                    fprintf(stderr, "ds4-bench: speculative decode at frontier %d returned no tokens\n", frontier);
+                    rc = 1;
+                    break;
+                }
+            } else {
+                if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
+                    fprintf(stderr, "ds4-bench: decode at frontier %d failed: %s\n", frontier, err);
+                    rc = 1;
+                    break;
+                }
+                toks[0] = token;
+                ntok = 1;
             }
             const double token_t1 = bench_now_sec();
-            if (i == 0) gen_first_sec = token_t1 - token_t0;
-            else gen_steady_sec += token_t1 - token_t0;
-            if (gen_token_buf) gen_token_buf[gen_token_count++] = token;
-            gen_done++;
+            const double call_sec = token_t1 - token_t0;
+            const bool count_as_steady = !first_gen_call;
+            if (first_gen_call) gen_first_sec = call_sec;
+            else gen_steady_sec += call_sec;
+
+            bool stop = false;
+            for (int j = 0; j < ntok && gen_done < cfg.gen_tokens; j++) {
+                if (toks[j] == eos) {
+                    stop = true;
+                    break;
+                }
+                if (gen_token_buf) gen_token_buf[gen_token_count++] = toks[j];
+                gen_done++;
+                if (count_as_steady) gen_steady_tokens++;
+            }
+            first_gen_call = false;
+            if (stop) break;
         }
         const double gen_t1 = bench_now_sec();
         if (cfg.show_output && gen_token_buf && gen_token_count > 0) {
@@ -795,7 +875,6 @@ int main(int argc, char **argv) {
         }
 
         const double gen_sec = gen_t1 - gen_t0;
-        const int gen_steady_tokens = gen_done > 1 ? gen_done - 1 : 0;
         fprintf(out,
                 "%d,%d,%.2f,%d,%.2f,%.3f,%d,%.2f,%llu\n",
                 frontier,

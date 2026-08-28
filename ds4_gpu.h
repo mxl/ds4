@@ -114,11 +114,13 @@ int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);
 int ds4_gpu_set_model_fd_for_map(int fd, const void *model_map);
 int ds4_gpu_build_derived_artifacts(const void *model_map, uint64_t model_size,
-                                    const char *model_path);
+                                     const char *model_path);
 int ds4_gpu_model_range_replaced(const void *model_map, uint64_t offset,
                                  uint64_t bytes);
 int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes);
 int ds4_gpu_set_model_map_spans(const void *model_map, uint64_t model_size, const uint64_t *offsets, const uint64_t *sizes, uint32_t count, uint64_t max_tensor_bytes);
+int ds4_gpu_set_support_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes);
+int ds4_gpu_clear_support_model_map(void);
 int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label);
 int ds4_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint64_t in_dim, uint64_t out_dim, const char *label);
 int ds4_gpu_q8_cache_suppressed(void);
@@ -163,6 +165,7 @@ void ds4_gpu_set_glm_model(bool enabled);
 void ds4_gpu_set_ssd_streaming(bool enabled);
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled);
 #ifdef __APPLE__
+void ds4_gpu_set_streaming_expert_cache_layer_count(uint32_t layers);
 int ds4_gpu_device_is_pre_m5_apple_silicon(void);
 int ds4_gpu_device_is_m5_apple_silicon(void);
 int ds4_gpu_set_decode_pipeline_fast_lookup(int enabled);
@@ -181,18 +184,80 @@ enum {
     DS4_GPU_TEST_MXFP4_DOWN_HALF_LUT = 1u << 4,
     DS4_GPU_TEST_OUTPUT_HC_WEIGHTS4 = 1u << 5,
     DS4_GPU_TEST_HC_RMS_SCALE_PROJ = 1u << 6,
+    DS4_GPU_TEST_IQ2_XXS_PAIR_TAIL_CULL = 1u << 7,
+    DS4_GPU_TEST_Q2_K_DOWN_TAIL_CULL = 1u << 8,
+    DS4_GPU_TEST_FLASH_ATTN_PREFILL_NSG4 = 1u << 9,
+    DS4_GPU_TEST_IQ2_XXS_PREDECODED = 1u << 10,
+    DS4_GPU_TEST_IQ2_XXS_SELECTED_ADDR = 1u << 11,
+    DS4_GPU_TEST_IQ2_XXS_SELECTED_ADDR_CACHE = 1u << 12,
 };
+uint32_t ds4_gpu_test_dsv4_flash_tail_cull_default_mask(uint32_t n_tokens);
+uint32_t ds4_gpu_test_flash_attn_prefill_nsg(
+    uint32_t n_q, uint32_t n_keys, uint32_t head_dim);
 void ds4_gpu_test_set_flags(uint32_t flags);
 void ds4_gpu_release_zero_prefix_prefill_mask_cache(void);
+#ifdef DS4_TEST_HOOKS
+uint32_t ds4_gpu_test_base_model_view_count(void);
+uint32_t ds4_gpu_test_support_model_view_count(void);
+int ds4_gpu_test_model_range_collection(const void *model_map,
+                                         uint64_t model_size,
+                                         uint64_t offset,
+                                         uint64_t len);
+#endif
 #else
 static inline int ds4_gpu_device_is_pre_m5_apple_silicon(void) { return 0; }
 static inline int ds4_gpu_device_is_m5_apple_silicon(void) { return 0; }
 #endif
 void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts);
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes);
+void ds4_gpu_set_streaming_expert_cache_layout(uint64_t gate_expert_bytes,
+                                               uint64_t down_expert_bytes);
 uint64_t ds4_gpu_recommended_working_set_size(void);
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void);
 uint32_t ds4_gpu_stream_expert_cache_current_count(void);
+int ds4_gpu_predecode_iq2_xxs(void *buffer,
+                              uint64_t raw_bytes,
+                              uint64_t buffer_bytes);
+typedef struct {
+    double gpu_start_seconds;
+    double gpu_end_seconds;
+} ds4_gpu_test_metal_timing;
+int ds4_gpu_test_iq2_pair_swiglu(
+        ds4_gpu_tensor *mid,
+        ds4_gpu_tensor *gate_scratch,
+        ds4_gpu_tensor *up_scratch,
+        const ds4_gpu_tensor *const gate_experts[6],
+        const ds4_gpu_tensor *const up_experts[6],
+        const int32_t expert_ids[6],
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t input_dim,
+        uint32_t mid_dim,
+        uint32_t total_experts,
+        uint32_t n_tokens,
+        float clamp,
+        bool predecoded,
+        ds4_gpu_test_metal_timing *timing);
+int ds4_gpu_test_q2_k_selected_down(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *const down_experts[6],
+        const ds4_gpu_tensor *rhs,
+        uint32_t input_dim,
+        uint32_t output_dim,
+        uint32_t simdgroups,
+        ds4_gpu_test_metal_timing *timing);
+int ds4_gpu_test_attn_out_low_q8_fixed_shape(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *rhs,
+        bool fixed_shape,
+        ds4_gpu_test_metal_timing *timing);
+int ds4_gpu_test_dense_q8_0_8192x4096(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *rhs,
+        ds4_gpu_test_metal_timing *timing);
 typedef struct ds4_gpu_stream_expert_table {
     const void *model_map;
     uint64_t    model_size;
@@ -211,6 +276,9 @@ void ds4_gpu_stream_expert_cache_release_resident(void);
 uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes);
+uint64_t ds4_gpu_stream_expert_cache_resident_bytes_for_expert_size(
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes);
 int ds4_gpu_stream_expert_cache_seed_selected(
         const ds4_gpu_stream_expert_table *table,
         const int32_t                     *selected_ids,
@@ -218,6 +286,9 @@ int ds4_gpu_stream_expert_cache_seed_selected(
 int ds4_gpu_stream_expert_cache_begin_selected_load(
         const ds4_gpu_stream_expert_table *table,
         const int32_t                     *selected_ids,
+        uint32_t                           n_selected);
+int ds4_gpu_stream_expert_cache_speculative_prefetch_next_layer(
+        const ds4_gpu_stream_expert_table *table,
         uint32_t                           n_selected);
 int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
         const ds4_gpu_stream_expert_table *table,

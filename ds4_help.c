@@ -174,6 +174,12 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
     opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: CUDA TP 2048; PRO long prompts 8192; others 4096.");
+    if (tool == DS4_HELP_BENCH) {
+        opt(fp, c, "--mtp FILE", "Optional legacy MTP or DSpark support GGUF.");
+        opt(fp, c, "--dspark", "Enable DSpark using the support GGUF passed with --mtp.");
+        opt(fp, c, "--dspark-confidence F", "Enable DSpark with confidence pruning threshold 0..1. Default: Metal 0.6; CUDA/ROCm 0.7");
+        opt(fp, c, "--dspark-strict", "Load DSpark support but keep target-only decode.");
+    }
     if (full) {
         if (tool != DS4_HELP_BENCH) {
             opt(fp, c, "--mtp FILE", "Optional MTP support GGUF used for draft-token probes.");
@@ -379,6 +385,9 @@ static void print_bench_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--gen-tokens N", "Greedy decode tokens per frontier. 0 for pure prefill. Default: 128");
     opt(fp, c, "--csv FILE", "Write CSV there instead of stdout.");
     opt(fp, c, "--dump-frontier-logits-dir DIR", "Write one full-logit JSON file per frontier.");
+    opt(fp, c, "--show-output", "Decode and print every emitted non-EOS probe token.");
+    para(fp, c, "With speculative greedy decode, one eval call may commit multiple tokens. gen_first_ms times the first call; gen_steady_tokens and gen_steady_tps use only tokens and call time after it.");
+    para(fp, c, "gen_tps remains all emitted non-EOS tokens divided by total generation wall time.");
     fputc('\n', fp);
 }
 
@@ -493,6 +502,7 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
     } else if (tool == DS4_HELP_BENCH || topic_is(topic, "benchmark")) {
         opt(fp, c, "csv", "./ds4-bench --prompt-file long.txt --ctx-max 32768 --csv speed.csv");
         opt(fp, c, "prefill only", "./ds4-bench --prompt-file long.txt --gen-tokens 0");
+        opt(fp, c, "SSD + DSpark", "./ds4-bench --prompt-file long.txt --ssd-streaming --mtp dspark.gguf --dspark");
     } else if (tool == DS4_HELP_EVAL || topic_is(topic, "evaluation")) {
         opt(fp, c, "first 10", "./ds4-eval --questions 10 --trace eval.trace");
         opt(fp, c, "plain", "./ds4-eval --plain --nothink --tokens 512");

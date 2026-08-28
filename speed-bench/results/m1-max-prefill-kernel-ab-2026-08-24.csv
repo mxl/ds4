@@ -1,0 +1,10 @@
+candidate,status,default_or_candidate_tps,rollback_or_control_tps,reported_delta_pct,delta_direction,full_model_runs,correctness,final_logits_compared,final_logits_differed,notes
+iq2-pair-tail-cull,retained-default,79.7225,79.1223,0.7528,default-faster-than-rollback,,bit-exact,,,positive value uses the reported rollback comparison direction
+q2-down-tail-cull,retained-default,79.8314,78.7802,1.3340,default-faster-than-rollback,,not-recorded,,,retained after balanced A/B
+nsg4-attention,retained-default,,,4.2400,candidate-faster-than-control,16,bit-exact,,,pooled across full-model runs
+zero-prefix-mask-cache,rejected-removed,,,-10.5956,candidate-versus-control,,not-recorded,,,performance regression
+iq2-shared-lut,rejected-removed,,,-0.6619,candidate-versus-control,,not-recorded,,,performance regression
+iq2-compact,rejected-removed,,,-0.9678,candidate-versus-control,,not-recorded,,,performance regression
+q2-compact,rejected-removed,,,-9.3246,candidate-versus-control,,not-recorded,,,performance regression
+pre-m5-hc-specialization,rejected-removed,,,-12.6172,candidate-versus-control,,not-recorded,,,performance regression
+q8-direct-rhs,rejected-removed,,,,,,failed,129280,129280,all final logits differed so timing was not production-relevant

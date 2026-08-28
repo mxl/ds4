@@ -3,3 +3,6 @@ __pycache__/
 local-runs/
 metal_decode_schedule_bench
 metal_prefill_variant_bench
+metal_iq2_pair_bench
+metal_q2_selected_down_bench
+metal_dense_q8_8192x4096_bench

@@ -27,6 +27,10 @@ typedef struct {
     int warmup_tokens;
     int ctx;
     int repeats;
+    uint32_t prefill_chunk;
+    uint32_t ssd_streaming_cache_experts;
+    uint64_t ssd_streaming_cache_bytes;
+    bool ssd_streaming;
 } bench_config;
 
 typedef struct {
@@ -45,7 +49,11 @@ static void usage(FILE *fp, const char *argv0) {
             "  --prefix-tokens N      timed prefill length (default: 8192)\n"
             "  --warmup-tokens N      untimed tokens per variant (default: 32; min: 32)\n"
             "  --ctx N                session allocation (default: max lengths + 1)\n"
-            "  --repeats N            alternating ABBA/BAAB pairs (default: 2)\n",
+            "  --repeats N            alternating ABBA/BAAB pairs (default: 2)\n"
+            "  --ssd-streaming        use SSD-backed model streaming (default: resident)\n"
+            "  --ssd-streaming-cache-experts N|NGB\n"
+            "                         exact expert count or routed memory budget\n"
+            "  --prefill-chunk N      graph prefill chunk size (default: 4096)\n",
             argv0);
 }
 
@@ -82,6 +90,7 @@ static bench_config parse_options(int argc, char **argv) {
         .warmup_tokens = DEFAULT_WARMUP_TOKENS,
         .ctx = 0,
         .repeats = DEFAULT_REPEATS,
+        .prefill_chunk = 4096,
     };
 
     for (int i = 1; i < argc; i++) {
@@ -106,6 +115,22 @@ static bench_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--repeats")) {
             cfg.repeats =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg, 1);
+        } else if (!strcmp(arg, "--ssd-streaming")) {
+            cfg.ssd_streaming = true;
+        } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
+            if (!ds4_parse_streaming_cache_experts_arg(
+                    need_arg(&i, argc, argv, arg),
+                    &cfg.ssd_streaming_cache_experts,
+                    &cfg.ssd_streaming_cache_bytes)) {
+                fprintf(stderr,
+                        "%s: --ssd-streaming-cache-experts must be a "
+                        "positive count or <number>GB\n",
+                        BENCH_NAME);
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--prefill-chunk")) {
+            cfg.prefill_chunk = (uint32_t)parse_int_arg(
+                need_arg(&i, argc, argv, arg), arg, 1);
         } else {
             fprintf(stderr, "%s: unknown option: %s\n", BENCH_NAME, arg);
             usage(stderr, argv[0]);
@@ -116,6 +141,14 @@ static bench_config parse_options(int argc, char **argv) {
     if (!cfg.candidate_env || cfg.candidate_env[0] == '\0' ||
         strchr(cfg.candidate_env, '=') != NULL) {
         fprintf(stderr, "%s: --candidate-env requires a valid name\n", BENCH_NAME);
+        exit(2);
+    }
+    if (!cfg.ssd_streaming &&
+        (cfg.ssd_streaming_cache_experts != 0 ||
+         cfg.ssd_streaming_cache_bytes != 0)) {
+        fprintf(stderr,
+                "%s: --ssd-streaming-cache-experts requires --ssd-streaming\n",
+                BENCH_NAME);
         exit(2);
     }
     const int longest =
@@ -243,25 +276,35 @@ static int compare_logits(
 
 static int warm_variant(
         ds4_engine         *engine,
+        ds4_session        *reusable_session,
         const bench_config *cfg,
         const ds4_tokens   *all_tokens,
         int                 variant,
         char               *err,
         size_t              errlen) {
-    ds4_session *session = NULL;
+    ds4_session *session = reusable_session;
+    const bool owns_session = session == NULL;
     ds4_tokens warmup = {
         .v = all_tokens->v,
         .len = cfg->warmup_tokens,
         .cap = cfg->warmup_tokens,
     };
     if (select_variant(cfg, variant) != 0) return 1;
-    if (ds4_session_create(&session, engine, cfg->ctx) != 0) {
+    if (owns_session && ds4_session_create(&session, engine, cfg->ctx) != 0) {
         fprintf(stderr,
                 "%s: failed to create %s warmup session\n",
                 BENCH_NAME,
                 variant == 0 ? "control" : "candidate");
         return 1;
     }
+    if (!owns_session) ds4_session_invalidate(session);
+    fprintf(stderr,
+            "%s: starting warmup variant=%s tokens=%d session=%s\n",
+            BENCH_NAME,
+            variant == 0 ? "control" : "candidate",
+            cfg->warmup_tokens,
+            owns_session ? "fresh" : "reused");
+    fflush(stderr);
     const int rc = ds4_session_sync(session, &warmup, err, errlen);
     if (rc != 0) {
         fprintf(stderr,
@@ -270,7 +313,7 @@ static int warm_variant(
                 variant == 0 ? "control" : "candidate",
                 err[0] ? err : "unknown error");
     }
-    ds4_session_free(session);
+    if (owns_session) ds4_session_free(session);
     return rc != 0;
 }
 
@@ -291,11 +334,15 @@ int main(int argc, char **argv) {
         .model_path = cfg.model_path,
         .backend = DS4_BACKEND_METAL,
         .context_size = cfg.ctx,
-        .prefill_chunk = 4096,
+        .prefill_chunk = cfg.prefill_chunk,
+        .ssd_streaming_cache_experts = cfg.ssd_streaming_cache_experts,
+        .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
         .power_percent = 100,
-        .warm_weights = true,
+        .warm_weights = !cfg.ssd_streaming,
+        .ssd_streaming = cfg.ssd_streaming,
     };
     ds4_engine *engine = NULL;
+    ds4_session *streaming_session = NULL;
     ds4_tokens tokens = {0};
     float *reference = NULL;
     float *observed = NULL;
@@ -330,10 +377,19 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s: logit buffer allocation failed\n", BENCH_NAME);
         goto done;
     }
+    /* Keep the large graph allocation stable while streamed model pages cycle. */
+    if (cfg.ssd_streaming &&
+        ds4_session_create(&streaming_session, engine, cfg.ctx) != 0) {
+        fprintf(stderr,
+                "%s: failed to create reusable SSD-streaming session\n",
+                BENCH_NAME);
+        goto done;
+    }
 
     fprintf(stderr,
             "%s: model=%s prompt=%s prefix=%d warmup=%d ctx=%d repeats=%d "
-            "candidate_env=%s\n",
+            "candidate_env=%s ssd_streaming=%s cache_experts=%u "
+            "cache_bytes=%llu prefill_chunk=%u\n",
             BENCH_NAME,
             cfg.model_path,
             cfg.prompt_path,
@@ -341,12 +397,22 @@ int main(int argc, char **argv) {
             cfg.warmup_tokens,
             cfg.ctx,
             cfg.repeats,
-            cfg.candidate_env);
+            cfg.candidate_env,
+            cfg.ssd_streaming ? "yes" : "no",
+            cfg.ssd_streaming_cache_experts,
+            (unsigned long long)cfg.ssd_streaming_cache_bytes,
+            cfg.prefill_chunk);
 
     for (int variant = 0; variant < VARIANT_COUNT; variant++) {
         err[0] = '\0';
         if (warm_variant(
-                engine, &cfg, &tokens, variant, err, sizeof(err)) != 0) {
+                engine,
+                streaming_session,
+                &cfg,
+                &tokens,
+                variant,
+                err,
+                sizeof(err)) != 0) {
             goto done;
         }
     }
@@ -362,17 +428,32 @@ int main(int argc, char **argv) {
         const char *pattern = (repeat & 1) == 0 ? "ABBA" : "BAAB";
         for (int slot = 0; slot < RUNS_PER_REPEAT; slot++) {
             const int variant = order[slot];
-            ds4_session *session = NULL;
+            ds4_session *session = streaming_session;
+            const bool owns_session = session == NULL;
+            fprintf(stderr,
+                    "%s: starting run=%zu repeat=%d pattern=%s slot=%d "
+                    "variant=%s tokens=%d session=%s\n",
+                    BENCH_NAME,
+                    run + 1,
+                    repeat + 1,
+                    pattern,
+                    slot + 1,
+                    variant == 0 ? "control" : "candidate",
+                    cfg.prefix_tokens,
+                    owns_session ? "fresh" : "reused");
+            fflush(stderr);
             if (select_variant(&cfg, variant) != 0 ||
-                ds4_session_create(&session, engine, cfg.ctx) != 0) {
+                (owns_session &&
+                 ds4_session_create(&session, engine, cfg.ctx) != 0)) {
                 fprintf(stderr,
                         "%s: failed to create run %zu %s session\n",
                         BENCH_NAME,
                         run + 1,
                         variant == 0 ? "control" : "candidate");
-                if (session) ds4_session_free(session);
+                if (owns_session && session) ds4_session_free(session);
                 goto done;
             }
+            if (!owns_session) ds4_session_invalidate(session);
 
             err[0] = '\0';
             const double t0 = now_sec();
@@ -386,7 +467,7 @@ int main(int argc, char **argv) {
                         run + 1,
                         variant == 0 ? "control" : "candidate",
                         err[0] ? err : "unknown error");
-                ds4_session_free(session);
+                if (owns_session) ds4_session_free(session);
                 goto done;
             }
             if (ds4_session_pos(session) != cfg.prefix_tokens) {
@@ -396,7 +477,7 @@ int main(int argc, char **argv) {
                         run + 1,
                         ds4_session_pos(session),
                         cfg.prefix_tokens);
-                ds4_session_free(session);
+                if (owns_session) ds4_session_free(session);
                 goto done;
             }
 
@@ -406,7 +487,7 @@ int main(int argc, char **argv) {
                         "%s: failed to copy logits at run %zu\n",
                         BENCH_NAME,
                         run + 1);
-                ds4_session_free(session);
+                if (owns_session) ds4_session_free(session);
                 goto done;
             }
             if (!have_reference) {
@@ -414,7 +495,7 @@ int main(int argc, char **argv) {
                     fprintf(stderr,
                             "%s: first measured run must be control\n",
                             BENCH_NAME);
-                    ds4_session_free(session);
+                    if (owns_session) ds4_session_free(session);
                     goto done;
                 }
                 memset(reference, 0x5a, logit_bytes);
@@ -423,13 +504,13 @@ int main(int argc, char **argv) {
                     fprintf(stderr,
                             "%s: failed to establish control reference\n",
                             BENCH_NAME);
-                    ds4_session_free(session);
+                    if (owns_session) ds4_session_free(session);
                     goto done;
                 }
                 have_reference = true;
             } else if (compare_logits(
                            reference, observed, vocab, run + 1) != 0) {
-                ds4_session_free(session);
+                if (owns_session) ds4_session_free(session);
                 goto done;
             }
 
@@ -450,7 +531,7 @@ int main(int argc, char **argv) {
                        ? (double)cfg.prefix_tokens / seconds
                        : 0.0);
             fflush(stdout);
-            ds4_session_free(session);
+            if (owns_session) ds4_session_free(session);
             run++;
         }
     }
@@ -492,6 +573,7 @@ done:
     free(reference);
     free(observed);
     ds4_tokens_free(&tokens);
+    if (streaming_session) ds4_session_free(streaming_session);
     if (engine) ds4_engine_close(engine);
     return rc;
 }

@@ -3786,6 +3786,15 @@ extern "C" int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model
     return 1;
 }
 
+extern "C" int ds4_gpu_set_support_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes) {
+    return ds4_gpu_set_model_map_range(model_map, model_size, map_offset,
+                                       map_size, max_tensor_bytes);
+}
+
+extern "C" int ds4_gpu_clear_support_model_map(void) {
+    return 1;
+}
+
 /* Register the mmap'd host model pointer for selective-cache lookups WITHOUT
  * triggering any device-side copy. Used by multi-GPU placement scaffolding's
  * multi-tier path so DS4_CUDA_COPY_MODEL cannot reintroduce a full-model
@@ -25401,16 +25410,15 @@ extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
                              layer_index, 1, force_resident ? 0 : 1, 0);
 }
 extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, uint32_t layer_index, uint32_t n_tokens, bool *mid_is_f16, bool force_resident) {
-    (void)force_resident;
     if (mid_is_f16) *mid_is_f16 = false;
     return routed_moe_launch(out, gate, up, mid, down, model_map, model_size,
                              gate_offset, up_offset, down_offset,
                              gate_type, down_type,
                              gate_expert_bytes, gate_row_bytes,
                              down_expert_bytes, down_row_bytes,
-                             expert_in_dim, expert_mid_dim, out_dim,
-                             selected, weights, n_total_expert, n_expert, clamp, x,
-                             layer_index, n_tokens, 1, 0);
+                              expert_in_dim, expert_mid_dim, out_dim,
+                              selected, weights, n_total_expert, n_expert, clamp, x,
+                              layer_index, n_tokens, force_resident ? 0 : 1, 0);
 }
 
 extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
@@ -30392,6 +30400,14 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
                                                  n_selected);
 }
 
+extern "C" int ds4_gpu_stream_expert_cache_speculative_prefetch_next_layer(
+        const ds4_gpu_stream_expert_table *table,
+        uint32_t                           n_selected) {
+    (void)table;
+    (void)n_selected;
+    return 1;
+}
+
 extern "C" uint32_t ds4_gpu_stream_expert_cache_budget_for_expert_size(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes) {
@@ -30518,6 +30534,87 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
 
 extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
     (void)bytes;
+}
+
+extern "C" void ds4_gpu_set_streaming_expert_cache_layout(
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    (void)gate_expert_bytes;
+    (void)down_expert_bytes;
+}
+
+extern "C" int ds4_gpu_predecode_iq2_xxs(
+        void *buffer,
+        uint64_t raw_bytes,
+        uint64_t buffer_bytes) {
+    (void)buffer;
+    (void)raw_bytes;
+    (void)buffer_bytes;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_iq2_pair_swiglu(
+        ds4_gpu_tensor *mid,
+        ds4_gpu_tensor *gate_scratch,
+        ds4_gpu_tensor *up_scratch,
+        const ds4_gpu_tensor *const gate_experts[6],
+        const ds4_gpu_tensor *const up_experts[6],
+        const int32_t expert_ids[6],
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t input_dim,
+        uint32_t mid_dim,
+        uint32_t total_experts,
+        uint32_t n_tokens,
+        float clamp,
+        bool predecoded,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)mid; (void)gate_scratch; (void)up_scratch;
+    (void)gate_experts; (void)up_experts; (void)expert_ids;
+    (void)x; (void)selected; (void)weights;
+    (void)input_dim; (void)mid_dim; (void)total_experts; (void)n_tokens;
+    (void)clamp; (void)predecoded; (void)timing;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_q2_k_selected_down(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *const down_experts[6],
+        const ds4_gpu_tensor *rhs,
+        uint32_t input_dim,
+        uint32_t output_dim,
+        uint32_t simdgroups,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)out; (void)down_experts; (void)rhs;
+    (void)input_dim; (void)output_dim; (void)simdgroups; (void)timing;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_attn_out_low_q8_fixed_shape(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *rhs,
+        bool fixed_shape,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)out; (void)weights; (void)rhs; (void)fixed_shape; (void)timing;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_dense_q8_0_8192x4096(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *rhs,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)out; (void)weights; (void)rhs; (void)timing;
+    return 0;
+}
+
+extern "C" uint64_t ds4_gpu_stream_expert_cache_resident_bytes_for_expert_size(
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    if (gate_expert_bytes > (UINT64_MAX - down_expert_bytes) / 2ull) return 0;
+    return gate_expert_bytes * 2ull + down_expert_bytes;
 }
 
 extern "C" uint32_t ds4_gpu_stream_expert_cache_configured_count(void) {

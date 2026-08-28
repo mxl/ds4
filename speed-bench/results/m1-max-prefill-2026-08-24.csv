@@ -1,0 +1,24 @@
+run,context_tokens,prefill_chunk,cache_setting,pagein_threads,prepare_ahead,expert_readahead,prefill_tps,status,source_artifact,notes
+initial-4096,4096,4096,28GB,,,disabled,55.84,ok,/tmp/ds4-prefill-4096.csv,generation-oriented cache
+cache4-4096,4096,4096,4 experts,,2,disabled,65.93,ok,/tmp/ds4-prefill-4096-cache4-ahead2.csv,
+cache4-8192,8192,8192,4 experts,,2,disabled,68.23,ok,/tmp/ds4-prefill-8192-cache4-ahead2.csv,
+cache4-pagein8,8192,8192,4 experts,8,2,disabled,70.37,ok,/tmp/ds4-prefill-8192-cache4-pagein8-ahead2.csv,
+cache4-pagein16,8192,8192,4 experts,16,4,disabled,69.20,ok,/tmp/ds4-prefill-8192-cache4-pagein16-ahead4.csv,
+final-run-1,8192,8192,1 expert,8,2,disabled,73.49,ok,/tmp/ds4-prefill-8192-cache1-pagein8-ahead2.csv,best observed
+final-run-2,8192,8192,1 expert,8,2,disabled,67.20,ok,/tmp/ds4-prefill-final-2.csv,
+final-run-3,8192,8192,1 expert,8,2,disabled,67.19,ok,/tmp/ds4-prefill-final-3.csv,
+no-layer-prepare,8192,8192,1 expert,0,0,disabled,52.30,ok,/tmp/ds4-prefill-8192-cache1-no-prepare.csv,
+darwin-readahead,8192,8192,4 experts,,2,enabled,52.93,ok,/tmp/ds4-prefill-8192-cache4-readahead-ahead2.csv,
+chunk4096,8192,4096,4 experts,8,2,disabled,69.54,ok,/tmp/ds4-prefill-8192-chunk4096.csv,two prefill chunks
+selected-address-512,512,512,not recorded,,,disabled,17.59,ok,/tmp/ds4-prefill-512-selected.csv,small-prefill selected-address path
+profile,8192,8192,not recorded,8,2,disabled,64.09,ok,/tmp/ds4-prefill-8192-profile.csv,instrumented run
+chunk16384,16384,16384,4 experts,8,2,disabled,,failed,/tmp/ds4-prefill-16384-cache4-pagein8-ahead2.csv,gpu layer 2 attention batch encode failed
+pair-swiglu-disabled,8192,8192,1 expert,8,2,disabled,66.62,ok,/tmp/ds4-prefill-no-pair-swiglu.csv,one run with DS4_METAL_DISABLE_MOE_MM_ID_PAIR_SWIGLU=1
+production-default-final-1,8192,8192,not recorded,,,not recorded,78.72,ok,,independent production run with retained IQ2 and Q2 tail culls and NSG4 attention
+production-default-final-2,8192,8192,not recorded,,,not recorded,78.37,ok,,independent production run with retained IQ2 and Q2 tail culls and NSG4 attention
+production-default-final-3,8192,8192,not recorded,,,not recorded,79.27,ok,,independent production run with retained IQ2 and Q2 tail culls and NSG4 attention
+production-default-final-median,8192,8192,not recorded,,,not recorded,78.72,summary,,median of three independent production runs
+tail-cull-only-state-sensitive-1,8192,8192,not recorded,,,not recorded,82.42,ok,,earlier tail-cull-only system-state-sensitive run set
+tail-cull-only-state-sensitive-2,8192,8192,not recorded,,,not recorded,80.12,ok,,earlier tail-cull-only system-state-sensitive run set
+tail-cull-only-state-sensitive-3,8192,8192,not recorded,,,not recorded,79.58,ok,,earlier tail-cull-only system-state-sensitive run set
+tail-cull-only-state-sensitive-median,8192,8192,not recorded,,,not recorded,80.12,summary,,median preserved separately from final production defaults

@@ -6173,6 +6173,15 @@ extern "C" int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model
     return 1;
 }
 
+extern "C" int ds4_gpu_set_support_model_map_range(const void *model_map, uint64_t model_size, uint64_t map_offset, uint64_t map_size, uint64_t max_tensor_bytes) {
+    return ds4_gpu_set_model_map_range(model_map, model_size, map_offset,
+                                       map_size, max_tensor_bytes);
+}
+
+extern "C" int ds4_gpu_clear_support_model_map(void) {
+    return 1;
+}
+
 extern "C" int ds4_gpu_set_model_map_spans(
         const void *model_map,
         uint64_t model_size,

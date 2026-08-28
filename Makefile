@@ -62,10 +62,10 @@ DS4_LINK_LIBS ?= $(CUDA_LDLIBS)
 METAL_LDLIBS := $(LDLIBS)
 endif
 
-.PHONY: all help clean test test-metal-session-batch test-mxfp4-cuda test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
+.PHONY: all help clean test test-streaming-expert-per-layer-quota test-metal-session-batch test-mxfp4-cuda test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
 
 ifeq ($(UNAME_S),Darwin)
-.PHONY: metal-decode-schedule-bench metal-prefill-variant-bench check-mxfp4-half-lut
+.PHONY: metal-decode-schedule-bench metal-prefill-variant-bench metal-iq2-pair-bench metal-q2-selected-down-bench metal-attn-low-q8-fixed-bench metal-dense-q8-8192x4096-bench check-mxfp4-half-lut test-flash-attn-geometry-metal test-support-model-views-metal
 
 all: ds4 ds4-server ds4-bench ds4-eval ds4-agent
 
@@ -74,10 +74,17 @@ help:
 	@echo "  make              Build Metal ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make cpu          Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test         Build and run tests"
+	@echo "  make test-streaming-expert-per-layer-quota  Run the model-free streaming cache policy oracle"
 	@echo "  make metal-decode-schedule-bench  Build the balanced Metal decode schedule benchmark"
 	@echo "  make metal-prefill-variant-bench  Build the balanced Metal prefill variant benchmark"
+	@echo "  make metal-iq2-pair-bench  Build the resident IQ2 raw-vs-predecoded pair benchmark"
+	@echo "  make metal-q2-selected-down-bench  Build the resident Q2_K selected-slot down benchmark"
+	@echo "  make metal-attn-low-q8-fixed-bench  Build the resident grouped Q8 attention-low benchmark"
+	@echo "  make metal-dense-q8-8192x4096-bench  Build the resident dense Q8 8192x4096 benchmark"
 	@echo "  make check-mxfp4-half-lut  Verify the checked-in MXFP4 half LUT matches the generator"
 	@echo "  make test-mxfp4-metal  Check the MXFP4 half LUT, then run Metal MXFP4 exactness tests"
+	@echo "  make test-flash-attn-geometry-metal  Run pre-M5 FlashAttention geometry exactness tests"
+	@echo "  make test-support-model-views-metal  Run persistent support-model view isolation tests"
 	@echo "  make dspark-verify-depth  Run DSpark speculative verification smoke if support GGUF is present"
 	@echo "  make mtp-verify-depth  Run legacy MTP speculative verification smoke if MTP GGUF is present"
 	@echo "  make clean        Remove build outputs"
@@ -125,10 +132,63 @@ speed-bench/metal_prefill_variant_bench: speed-bench/metal_prefill_variant_bench
 
 metal-prefill-variant-bench: speed-bench/metal_prefill_variant_bench
 
+speed-bench/metal_iq2_pair_bench.o: speed-bench/metal_iq2_pair_bench.c ds4_gpu.h
+	$(CC) $(CFLAGS) -DDS4_TEST_HOOKS -I. -c -o $@ $<
+
+speed-bench/metal_iq2_pair_bench: speed-bench/metal_iq2_pair_bench.o ds4_metal_test_hooks.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+metal-iq2-pair-bench: speed-bench/metal_iq2_pair_bench
+
+speed-bench/metal_q2_selected_down_bench.o: speed-bench/metal_q2_selected_down_bench.c ds4_gpu.h
+	$(CC) $(CFLAGS) -DDS4_TEST_HOOKS -I. -c -o $@ $<
+
+speed-bench/metal_q2_selected_down_bench: speed-bench/metal_q2_selected_down_bench.o ds4_metal_test_hooks.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+metal-q2-selected-down-bench: speed-bench/metal_q2_selected_down_bench
+
+speed-bench/metal_attn_low_q8_fixed_bench.o: speed-bench/metal_attn_low_q8_fixed_bench.c ds4_gpu.h
+	$(CC) $(CFLAGS) -DDS4_TEST_HOOKS -I. -c -o $@ $<
+
+speed-bench/metal_attn_low_q8_fixed_bench: speed-bench/metal_attn_low_q8_fixed_bench.o ds4_metal_test_hooks.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+metal-attn-low-q8-fixed-bench: speed-bench/metal_attn_low_q8_fixed_bench
+
+speed-bench/metal_dense_q8_8192x4096_bench.o: speed-bench/metal_dense_q8_8192x4096_bench.c ds4_gpu.h
+	$(CC) $(CFLAGS) -DDS4_TEST_HOOKS -I. -c -o $@ $<
+
+speed-bench/metal_dense_q8_8192x4096_bench: speed-bench/metal_dense_q8_8192x4096_bench.o ds4_metal_test_hooks.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+metal-dense-q8-8192x4096-bench: speed-bench/metal_dense_q8_8192x4096_bench
+
 tests/test_mxfp4_metal.o: tests/test_mxfp4_metal.c ds4_gpu.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 
 tests/test_mxfp4_metal: tests/test_mxfp4_metal.o ds4_metal.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+tests/test_dsv4_flash_tail_cull_metal.o: tests/test_dsv4_flash_tail_cull_metal.c ds4_gpu.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_dsv4_flash_tail_cull_metal: tests/test_dsv4_flash_tail_cull_metal.o ds4_metal.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+tests/test_flash_attn_geometry_metal.o: tests/test_flash_attn_geometry_metal.c ds4_gpu.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_flash_attn_geometry_metal: tests/test_flash_attn_geometry_metal.o ds4_metal.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+ds4_metal_test_hooks.o: ds4_metal.m ds4_gpu.h ds4_streaming_expert_policy.h $(METAL_SRCS)
+	$(CC) $(OBJCFLAGS) -DDS4_TEST_HOOKS -c -o $@ ds4_metal.m
+
+tests/test_support_model_views_metal.o: tests/test_support_model_views_metal.c ds4_gpu.h
+	$(CC) $(CFLAGS) -DDS4_TEST_HOOKS -I. -c -o $@ $<
+
+tests/test_support_model_views_metal: tests/test_support_model_views_metal.o ds4_metal_test_hooks.o
 	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
 
 check-mxfp4-half-lut:
@@ -136,6 +196,15 @@ check-mxfp4-half-lut:
 
 test-mxfp4-metal: check-mxfp4-half-lut tests/test_mxfp4_metal
 	./tests/test_mxfp4_metal
+
+test-dsv4-flash-tail-cull-metal: tests/test_dsv4_flash_tail_cull_metal
+	./tests/test_dsv4_flash_tail_cull_metal
+
+test-flash-attn-geometry-metal: tests/test_flash_attn_geometry_metal
+	./tests/test_flash_attn_geometry_metal
+
+test-support-model-views-metal: tests/test_support_model_views_metal
+	./tests/test_support_model_views_metal
 
 cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_agent_cpu.o ds4_help.o ds4_web.o ds4_kvstore.o linenoise.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS)
 	$(CC) $(CFLAGS) -o ds4 ds4_cli_cpu.o ds4_help.o linenoise.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
@@ -158,6 +227,7 @@ help:
 	@echo "  make rocm                Alias for make strix-halo"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test                Build and run tests"
+	@echo "  make test-streaming-expert-per-layer-quota  Run the model-free streaming cache policy oracle"
 	@echo "  make dspark-verify-depth Run DSpark speculative verification smoke if support GGUF is present"
 	@echo "  make mtp-verify-depth    Run legacy MTP speculative verification smoke if MTP GGUF is present"
 	@echo "  make clean               Remove build outputs"
@@ -298,7 +368,7 @@ ds4_eval_cpu.o: ds4_eval.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
 ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_agent.c
 
-ds4_metal.o: ds4_metal.m ds4_gpu.h $(METAL_SRCS)
+ds4_metal.o: ds4_metal.m ds4_gpu.h ds4_streaming_expert_policy.h $(METAL_SRCS)
 	$(CC) $(OBJCFLAGS) -c -o $@ ds4_metal.m
 
 ds4_cuda.o: ds4_cuda.cu ds4_gpu.h ds4_gpu_mgpu.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_mmq.h
@@ -345,6 +415,18 @@ tests/test_layer_pack.o: tests/test_layer_pack.c ds4_layer_pack.h
 
 tests/test_layer_pack: tests/test_layer_pack.o ds4_layer_pack.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+
+tests/test_streaming_expert_per_layer_quota: tests/test_streaming_expert_per_layer_quota.c ds4_streaming_expert_policy.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_streaming_expert_per_layer_quota.c
+
+test-streaming-expert-per-layer-quota: tests/test_streaming_expert_per_layer_quota
+	./tests/test_streaming_expert_per_layer_quota
+
+tests/test_speculative_prefetch_prediction: tests/test_speculative_prefetch_prediction.c
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_speculative_prefetch_prediction.c
+
+test-speculative-prefetch-prediction: tests/test_speculative_prefetch_prediction
+	./tests/test_speculative_prefetch_prediction
 
 tests/test_gpu_args.o: tests/test_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -I. -DDS4_NO_GPU -c -o $@ $<
@@ -441,12 +523,14 @@ else
 endif
 
 test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test \
-	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
+	tests/test_layer_pack tests/test_streaming_expert_per_layer_quota tests/test_speculative_prefetch_prediction tests/test_engine_mgpu_placement tests/test_gpu_args \
 	$(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
 	./ds4-eval --self-test-extractors
 	./ds4_agent_test
 	./ds4_test
 	./tests/test_layer_pack
+	./tests/test_streaming_expert_per_layer_quota
+	./tests/test_speculative_prefetch_prediction
 	./tests/test_engine_mgpu_placement
 	./tests/test_gpu_args
 	./tests/test_gpu_args_cli.sh
@@ -488,4 +572,4 @@ mxfp4-dot-test: tests/test_mxfp4_dot.c
 	./tests/test_mxfp4_dot
 
 clean:
-	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
+	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/metal_iq2_pair_bench speed-bench/metal_q2_selected_down_bench speed-bench/metal_attn_low_q8_fixed_bench speed-bench/metal_dense_q8_8192x4096_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_dsv4_flash_tail_cull_metal tests/test_flash_attn_geometry_metal tests/test_support_model_views_metal tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_streaming_expert_per_layer_quota tests/test_speculative_prefetch_prediction tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o

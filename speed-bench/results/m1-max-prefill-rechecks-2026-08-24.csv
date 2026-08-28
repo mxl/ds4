@@ -1,0 +1,9 @@
+experiment_id,design,control_label,candidate_label,control_samples,candidate_samples,total_runs,control_tps,candidate_tps,candidate_delta_pct,delta_direction,exactness,decision,notes
+current-production-recheck,independent-production,expert-readahead-enabled,,3,0,3,84.95,,,baseline,not-recorded,production-baseline,"runs 89.01|84.95|83.99; control_tps is median"
+iq2-pair-tail-cull-rollback,paired,default,rollback,2,2,4,85.6421,84.1657,-1.7239,candidate-vs-control,full-vocabulary-bit-identical,retain-default,default is 1.754% faster than rollback
+q2-down-tail-cull-rollback,paired,default,rollback,2,2,4,84.9390,84.2893,-0.7649,candidate-vs-control,full-vocabulary-bit-identical,retain-default,default is 0.771% faster than rollback
+nsg4-attention-rollback,paired,default,rollback,2,2,4,84.5474,80.3687,-4.9424,candidate-vs-control,full-vocabulary-bit-identical,retain-default,default is 5.199% faster than rollback
+mtl-use-resource-hint,paired,control,useResource-candidate,2,2,4,91.8598,86.4665,-5.8712,candidate-vs-control,full-vocabulary-bit-identical,reject,performance regression
+read-overwrite-mem-none-preliminary,paired,control,mem-none-candidate,2,2,4,,,+0.8152,candidate-vs-control,full-vocabulary-bit-identical,superseded-by-larger-ab,preliminary result only
+read-overwrite-mem-none-eight-run,balanced-ab,control,mem-none-candidate,4,4,8,,,-2.2622,candidate-vs-control,full-vocabulary-bit-identical,reject-remove,larger run reversed the preliminary result; candidate removed entirely
+expert-readahead-prefill,balanced-ab,enabled,disabled,4,4,8,85.3762,84.5758,-0.9375,disabled-candidate-vs-enabled-control,full-vocabulary-bit-identical,keep-enabled,enabled is 0.946% faster; prefill launcher no longer disables readahead

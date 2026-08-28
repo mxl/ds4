@@ -697,11 +697,15 @@ static ds4_shape g_ds4_shape = {
 };
 
 static uint32_t g_ds4_compress_ratios[DS4_MAX_LAYER] = {0};
+static uint32_t g_ds4_runtime_n_layer = 0;
+static uint32_t g_ds4_runtime_n_expert_used = 0;
 
 #define DS4_MODEL_SHAPE_NAME          (g_ds4_shape.name)
 #define DS4_MODEL_FAMILY              (g_ds4_shape.family)
 #define DS4_MODEL_VARIANT             (g_ds4_shape.variant)
-#define DS4_N_LAYER                   (g_ds4_shape.n_layer)
+#define DS4_N_LAYER                   (g_ds4_runtime_n_layer != 0 ? \
+                                        g_ds4_runtime_n_layer : \
+                                        g_ds4_shape.n_layer)
 #define DS4_N_EMBD                    (g_ds4_shape.n_embd)
 #define DS4_N_VOCAB                   (g_ds4_shape.n_vocab)
 #define DS4_N_HEAD                    (g_ds4_shape.n_head)
@@ -713,7 +717,9 @@ static uint32_t g_ds4_compress_ratios[DS4_MAX_LAYER] = {0};
 #define DS4_N_LORA_Q                  (g_ds4_shape.n_lora_q)
 #define DS4_N_LORA_O                  (g_ds4_shape.n_lora_o)
 #define DS4_N_EXPERT                  (g_ds4_shape.n_expert)
-#define DS4_N_EXPERT_USED             (g_ds4_shape.n_expert_used)
+#define DS4_N_EXPERT_USED             (g_ds4_runtime_n_expert_used != 0 ? \
+                                        g_ds4_runtime_n_expert_used : \
+                                        g_ds4_shape.n_expert_used)
 #define DS4_N_EXPERT_SHARED           (g_ds4_shape.n_expert_shared)
 #define DS4_N_FF_EXP                  (g_ds4_shape.n_ff_exp)
 #define DS4_N_FF_DENSE                (g_ds4_shape.n_ff_dense)
@@ -4564,6 +4570,36 @@ static bool ds4_streaming_routed_expert_bytes(
     return true;
 }
 
+static uint64_t ds4_streaming_cache_resident_expert_bytes(
+        const ds4_weights *weights,
+        uint64_t raw_expert_bytes) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (weights && raw_expert_bytes != 0) {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            uint64_t gate_expert_bytes = 0;
+            uint64_t down_expert_bytes = 0;
+            if (!streaming_layer_gate_down_expert_bytes(
+                    &weights->layer[il],
+                    &gate_expert_bytes,
+                    &down_expert_bytes) ||
+                gate_expert_bytes >
+                    (UINT64_MAX - down_expert_bytes) / 2ull ||
+                gate_expert_bytes * 2ull + down_expert_bytes !=
+                    raw_expert_bytes) {
+                continue;
+            }
+            const uint64_t resident =
+                ds4_gpu_stream_expert_cache_resident_bytes_for_expert_size(
+                    gate_expert_bytes, down_expert_bytes);
+            return resident != 0 ? resident : raw_expert_bytes;
+        }
+    }
+#else
+    (void)weights;
+#endif
+    return raw_expert_bytes;
+}
+
 enum { DS4_STREAMING_PREFILL_HEADROOM_LAYERS = 2 };
 
 static bool ds4_streaming_cacheable_expert_count(
@@ -4658,6 +4694,8 @@ static uint32_t ds4_streaming_cache_experts_for_byte_budget(
         !ds4_streaming_routed_expert_bytes(weights, &per_expert_bytes)) {
         return 0;
     }
+    per_expert_bytes = ds4_streaming_cache_resident_expert_bytes(
+        weights, per_expert_bytes);
     if (per_expert_bytes_out) *per_expert_bytes_out = per_expert_bytes;
     return ds4_ssd_cache_experts_for_byte_budget(bytes, per_expert_bytes);
 }
@@ -4682,6 +4720,49 @@ static ds4_gpu_stream_expert_table graph_stream_expert_table_make(
     table.gate_expert_bytes = gate_expert_bytes;
     table.down_expert_bytes = down_expert_bytes;
     return table;
+}
+
+static bool metal_graph_decode_speculative_prefetch_next(
+        const ds4_model     *model,
+        const ds4_weights   *weights,
+        uint32_t             il,
+        uint64_t             gate_expert_bytes,
+        uint64_t             down_expert_bytes) {
+    if (!model || !weights) return true;
+    if (getenv("DS4_METAL_ENABLE_STREAMING_EXPERT_SPECULATIVE_PREFETCH") == NULL ||
+        getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_SPECULATIVE_PREFETCH") != NULL) {
+        return true;
+    }
+    const uint32_t next_il = il + 1u;
+    if (next_il >= DS4_N_LAYER) return true;
+    const ds4_layer_weights *next_layer = &weights->layer[next_il];
+    if (!next_layer ||
+        !next_layer->ffn_gate_exps ||
+        !next_layer->ffn_up_exps ||
+        !next_layer->ffn_down_exps) {
+        return true;
+    }
+    const uint64_t next_gate_row_bytes =
+        routed_expert_row_bytes(next_layer->ffn_gate_exps);
+    const uint64_t next_down_row_bytes =
+        routed_expert_row_bytes(next_layer->ffn_down_exps);
+    const uint64_t next_gate_expert_bytes =
+        next_layer->ffn_gate_exps->dim[1] * next_gate_row_bytes;
+    const uint64_t next_down_expert_bytes =
+        next_layer->ffn_down_exps->dim[1] * next_down_row_bytes;
+    if (next_gate_expert_bytes != gate_expert_bytes ||
+        next_down_expert_bytes != down_expert_bytes) {
+        return true;
+    }
+    const ds4_gpu_stream_expert_table next_table =
+        graph_stream_expert_table_make(model,
+                                       next_layer,
+                                       next_il,
+                                       next_gate_expert_bytes,
+                                       next_down_expert_bytes);
+    return ds4_gpu_stream_expert_cache_speculative_prefetch_next_layer(
+            &next_table,
+            (uint32_t)DS4_N_EXPERT_USED) != 0;
 }
 #endif
 
@@ -4901,7 +4982,8 @@ static bool weights_layer_has_required(const ds4_layer_weights *l, uint32_t il) 
     {
         return false;
     }
-    if (il < DS4_N_HASH_LAYER && !l->ffn_gate_tid2eid) return false;
+    if (il < DS4_N_HASH_LAYER && g_ds4_runtime_n_expert_used == 0 &&
+        !l->ffn_gate_tid2eid) return false;
     return true;
 }
 
@@ -5108,8 +5190,9 @@ static void weights_validate_layout(
         tensor_expect_dense_quant_layout(l->ffn_gate_shexp, 2, DS4_N_EMBD, DS4_N_FF_EXP, 0);
         tensor_expect_dense_quant_layout(l->ffn_up_shexp,   2, DS4_N_EMBD, DS4_N_FF_EXP, 0);
         tensor_expect_dense_quant_layout(l->ffn_down_shexp, 2, DS4_N_FF_EXP, DS4_N_EMBD, 0);
-        if (il < DS4_N_HASH_LAYER) {
-            tensor_expect_layout(l->ffn_gate_tid2eid, DS4_TENSOR_I32, 2, DS4_N_EXPERT_USED, DS4_N_VOCAB, 0);
+        if (l->ffn_gate_tid2eid) {
+            tensor_expect_layout(l->ffn_gate_tid2eid, DS4_TENSOR_I32, 2,
+                                 g_ds4_shape.n_expert_used, DS4_N_VOCAB, 0);
         }
     }
 }
@@ -5811,9 +5894,57 @@ static void config_validate_model(const ds4_model *m) {
     if (model_get_string(m, "general.architecture", &arch) &&
         ds4_streq(arch, "glm-dsa")) {
         config_validate_glm_dsa_model(m);
-        return;
+    } else {
+        config_validate_deepseek4_model(m);
     }
-    config_validate_deepseek4_model(m);
+
+    const char *layer_limit_env = getenv("DS4_LAYER_LIMIT_OVERRIDE");
+    if (layer_limit_env && layer_limit_env[0] != '\0') {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long parsed = strtoul(layer_limit_env, &end, 10);
+        if (errno != 0 || !end || *end != '\0' || parsed == 0 ||
+            parsed > g_ds4_shape.n_layer) {
+            fprintf(stderr,
+                    "ds4: DS4_LAYER_LIMIT_OVERRIDE must be in [1,%u], got %s\n",
+                    g_ds4_shape.n_layer,
+                    layer_limit_env);
+            exit(1);
+        }
+        if ((uint32_t)parsed != g_ds4_shape.n_layer) {
+            const uint32_t native_layers = g_ds4_shape.n_layer;
+            g_ds4_runtime_n_layer = (uint32_t)parsed;
+            fprintf(stderr,
+                    "ds4: runtime depth model surgery enabled: layers %u -> %u; "
+                    "outputs intentionally differ from the source model\n",
+                    native_layers,
+                    g_ds4_runtime_n_layer);
+        }
+    }
+
+    const char *routed_top_k_env = getenv("DS4_ROUTED_TOP_K_OVERRIDE");
+    if (routed_top_k_env && routed_top_k_env[0] != '\0') {
+        char *end = NULL;
+        errno = 0;
+        const unsigned long parsed = strtoul(routed_top_k_env, &end, 10);
+        if (errno != 0 || !end || *end != '\0' || parsed == 0 ||
+            parsed > g_ds4_shape.n_expert_used) {
+            fprintf(stderr,
+                    "ds4: DS4_ROUTED_TOP_K_OVERRIDE must be in [1,%u], got %s\n",
+                    g_ds4_shape.n_expert_used,
+                    routed_top_k_env);
+            exit(1);
+        }
+        if ((uint32_t)parsed != g_ds4_shape.n_expert_used) {
+            const uint32_t native_top_k = g_ds4_shape.n_expert_used;
+            g_ds4_runtime_n_expert_used = (uint32_t)parsed;
+            fprintf(stderr,
+                    "ds4: runtime routed-expert model surgery enabled: top-k %u -> %u; "
+                    "outputs intentionally differ from the source model\n",
+                    native_top_k,
+                    g_ds4_runtime_n_expert_used);
+        }
+    }
 }
 
 static void weights_bind_output(
@@ -5939,7 +6070,7 @@ static void weights_bind_layer(ds4_layer_weights *l, const ds4_model *m, uint32_
     l->ffn_up_shexp    = required_tensorf(m, "blk.%u.ffn_up_shexp.weight", il);
     l->ffn_down_shexp  = required_tensorf(m, "blk.%u.ffn_down_shexp.weight", il);
 
-    if (il < DS4_N_HASH_LAYER) {
+    if (il < DS4_N_HASH_LAYER && g_ds4_runtime_n_expert_used == 0) {
         l->ffn_gate_tid2eid = required_tensorf(m, "blk.%u.ffn_gate_tid2eid.weight", il);
     }
 }
@@ -29892,7 +30023,8 @@ static bool metal_graph_encode_layer_ffn_batch(
         uint32_t                pos0,
         uint32_t                n_tokens,
         ds4_decode_item         *decode_items,
-        int                     decode_count) {
+        int                     decode_count,
+        bool                    force_resident) {
     if (n_tokens == 0 || n_tokens > g->prefill_cap) return false;
     if (decode_count < 0 ||
         (decode_count > 0 &&
@@ -30050,7 +30182,7 @@ static bool metal_graph_encode_layer_ffn_batch(
     }
     DS4_METAL_PROFILE_FFN_STAGE("router");
 
-    if (ok) {
+    if (ok && !force_resident) {
         ok = metal_graph_cuda_stream_prefill_batch_selected_load(g,
                                                                  model,
                                                                  layer,
@@ -30065,6 +30197,7 @@ static bool metal_graph_encode_layer_ffn_batch(
     bool rocm_batch_selected_async_started = false;
     const bool rocm_batch_selected_shared_overlap =
         ok &&
+        !force_resident &&
         g->ssd_streaming &&
         !g->quality &&
         n_tokens > 1 &&
@@ -30094,12 +30227,14 @@ static bool metal_graph_encode_layer_ffn_batch(
 #endif
 
     const bool selected_readahead_shared =
+        !force_resident &&
         metal_graph_stream_prefill_selected_readahead_shared_enabled(g)
 #ifdef DS4_ROCM_BUILD
         && !rocm_batch_selected_async_started
 #endif
         ;
     if (ok &&
+        !force_resident &&
         metal_graph_stream_prefill_selected_readahead_enabled(g) &&
 #ifdef DS4_ROCM_BUILD
         !rocm_batch_selected_async_started &&
@@ -30228,6 +30363,7 @@ static bool metal_graph_encode_layer_ffn_batch(
 
     if (ok &&
         !shared_done &&
+        !force_resident &&
         (metal_graph_stream_prefill_selected_pagein_enabled(g) ||
          metal_graph_stream_prefill_selected_madvise_enabled(g))) {
         metal_graph_stream_pagein_job pagein_job;
@@ -30332,7 +30468,7 @@ static bool metal_graph_encode_layer_ffn_batch(
                                                x_row,
                                                NULL,
                                                il,
-                                               false) != 0;
+                                               force_resident) != 0;
             ds4_gpu_tensor_free(w_row);
             ds4_gpu_tensor_free(sel_row);
             ds4_gpu_tensor_free(x_row);
@@ -30374,7 +30510,7 @@ static bool metal_graph_encode_layer_ffn_batch(
                                                il,
                                                n_tokens,
                                                &g->batch_routed_mid_is_f16,
-                                               false) != 0;
+                                               force_resident) != 0;
     }
     if (ok) {
         metal_graph_debug_dump_tensor("ffn_moe_gate_clamped", metal_graph_batch_routed_gate(g),
@@ -30498,7 +30634,6 @@ static bool metal_graph_encode_layer_ffn_batch(
         metal_graph_debug_dump_tensor("hc_ffn_post", metal_graph_batch_next_hc(g),
                                       (uint64_t)n_tokens * hc_dim, il, pos0);
     }
-    DS4_METAL_PROFILE_FFN_STAGE("hc_post");
     ds4_gpu_tensor_free(tp_ffn_x);
     ds4_gpu_tensor_free(next_hc_view);
     ds4_gpu_tensor_free(ffn_cur_view);
@@ -30531,7 +30666,8 @@ static bool metal_graph_encode_layer_batch(
     }
     if (ok) {
         ok = metal_graph_encode_layer_ffn_batch(g, model, layer, il, pos0,
-                                                 n_tokens, NULL, 0);
+                                                 n_tokens, NULL, 0,
+                                                 false);
         if (!ok) {
             fprintf(stderr, "ds4: gpu layer %u ffn batch encode failed\n", il);
         }
@@ -30685,6 +30821,25 @@ static bool metal_graph_eval_token_raw_swa_streaming(
         if (profile) {
             encode_s += tl_encoded - tl0;
             execute_s += tl_done - tl_encoded;
+        }
+        if (ok && il + 1 < DS4_N_LAYER) {
+#ifndef DS4_NO_GPU
+            const ds4_layer_weights *cur_layer = &weights->layer[il];
+            if (cur_layer->ffn_gate_exps && cur_layer->ffn_up_exps &&
+                cur_layer->ffn_down_exps) {
+                const uint64_t cur_gate_row_bytes =
+                    routed_expert_row_bytes(cur_layer->ffn_gate_exps);
+                const uint64_t cur_down_row_bytes =
+                    routed_expert_row_bytes(cur_layer->ffn_down_exps);
+                const uint64_t cur_gate_expert_bytes =
+                    cur_layer->ffn_gate_exps->dim[1] * cur_gate_row_bytes;
+                const uint64_t cur_down_expert_bytes =
+                    cur_layer->ffn_down_exps->dim[1] * cur_down_row_bytes;
+                metal_graph_decode_speculative_prefetch_next(
+                        model, weights, il,
+                        cur_gate_expert_bytes, cur_down_expert_bytes);
+            }
+#endif
         }
     }
 
@@ -32543,10 +32698,11 @@ static bool metal_graph_eval_dspark_stage_block(
                                                      dspark_model,
                                                      block,
                                                      stage,
-                                                     pos,
-                                                     draft,
-                                                     NULL,
-                                                     0);
+                                                pos,
+                                                draft,
+                                                NULL,
+                                                0,
+                                                true);
     DS4_DSPARK_PROFILE_STAGE("ffn");
     if (ok &&
         !prepare_next_stage_input &&
@@ -34147,9 +34303,9 @@ static bool metal_graph_encode_prefill_stage_batch(
         if (!metal_graph_encode_layer_batch(g,
                                             model,
                                             &weights->layer[il],
-                                            il,
-                                            pos0,
-                                            n_tokens)) {
+                                             il,
+                                             pos0,
+                                             n_tokens)) {
             return false;
         }
         if (g->pipeline_capture_chunk_len != 0 &&
@@ -34505,16 +34661,16 @@ static bool metal_graph_prefill_layer_major(
             ok = metal_graph_encode_layer_batch(g,
                                                 model,
                                                 &weights->layer[il],
-                                                il,
-                                                start,
-                                                n_tokens);
+                                                 il,
+                                                 start,
+                                                 n_tokens);
             if (!ok) {
                 fprintf(stderr, "ds4: gpu whole-prefill layer %u encode failed\n", il);
             }
             if (ok) ok = metal_graph_dspark_capture_prefill_layer(g,
-                                                                  il,
-                                                                  start,
-                                                                  n_tokens);
+                                                         il,
+                                                         start,
+                                                         n_tokens);
             if (show_progress) {
                 fprintf(stderr, "ds4: gpu prefill layer %u/%u\r", il + 1, (uint32_t)DS4_N_LAYER);
                 fflush(stderr);
@@ -34831,7 +34987,8 @@ static bool metal_graph_prefill_layer_major(
                                                             start,
                                                             n_tokens,
                                                             NULL,
-                                                            0);
+                                                            0,
+                                                            false);
             if (!ok) {
                 fprintf(stderr, "ds4: gpu layer-major prefill layer %u ffn encode failed\n", il);
             }
@@ -34893,9 +35050,9 @@ static bool metal_graph_prefill_layer_major(
             if (ok) ok = metal_graph_encode_layer_batch(g,
                                                         model,
                                                         &weights->layer[il],
-                                                        il,
-                                                        start,
-                                                        n_tokens);
+                                                         il,
+                                                         start,
+                                                         n_tokens);
             if (!ok) {
                 fprintf(stderr, "ds4: gpu layer-major prefill layer %u encode failed\n", il);
             }
@@ -35401,7 +35558,6 @@ static bool metal_graph_verify_suffix_tops_impl(
     if (selected_profile) {
         metal_graph_stream_prefill_selected_profile_reset(g);
     }
-
     /* Under TP, verify every speculative block against the two resident
      * expert halves. Both ranks encode identically, so one batch gate per
      * layer reconstructs the routed result while preserving their KV state. */
@@ -35452,7 +35608,7 @@ static bool metal_graph_verify_suffix_tops_impl(
                          il,
                          n_tokens,
                          "DSpark verifier selected profile") &&
-                 ds4_gpu_begin_commands() != 0;
+                  ds4_gpu_begin_commands() != 0;
         }
 #if defined(__APPLE__)
         /* Tiny DFlash batches are expensive enough to keep Metal busy while
@@ -36918,6 +37074,8 @@ static uint64_t ds4_engine_dynamic_expert_cache_bytes(
                                            &per_expert_bytes)) {
         return 0;
     }
+    per_expert_bytes = ds4_streaming_cache_resident_expert_bytes(
+        &e->weights, per_expert_bytes);
     if (e->ssd_streaming_cache_experts > UINT64_MAX / per_expert_bytes) {
         return UINT64_MAX;
     }
@@ -36930,6 +37088,12 @@ static uint64_t ds4_engine_streaming_transient_guard_bytes(
     uint64_t total = ds4_engine_dynamic_expert_cache_bytes(e);
     total = ds4_add_sat_u64(total, e->ssd_streaming_full_layer_bytes);
     total = ds4_add_sat_u64(total, e->ssd_streaming_prefill_headroom_bytes);
+    if (e->support_kind == DS4_SUPPORT_DSPARK && e->mtp_model.size != 0) {
+        /* The first SSD+DSpark implementation keeps support weights on the
+         * ordinary mapped-model path, so reserve their full file-backed span
+         * rather than letting the base expert cache consume that headroom. */
+        total = ds4_add_sat_u64(total, e->mtp_model.size);
+    }
     return total;
 }
 
@@ -43026,9 +43190,9 @@ static bool glm_graph_encode_sparse_ffn_indexed_batch_routed_moe(
                                                   stage_t0);
     if (ok) ok = glm_graph_profile_router_selection_batch(g,
                                                           l,
-                                                          il,
-                                                          pos0,
-                                                          n_tokens);
+                                                     il,
+                                                     pos0,
+                                                     n_tokens);
     if (ok) ok = glm_graph_capture_prefill_seed_router_selected(g,
                                                                 il,
                                                                 n_tokens);
@@ -43496,9 +43660,9 @@ static bool glm_graph_encode_ffn_batch(
     }
     if (ok) ok = glm_graph_profile_router_selection_batch(g,
                                                           l,
-                                                          il,
-                                                          pos0,
-                                                          n_tokens);
+                                                 il,
+                                                 pos0,
+                                                 n_tokens);
     const bool tp_batch_split_ffn = g->tp_world == 2;
     if (ok && tp_batch_split_ffn) {
         ok = glm_graph_tp_batch_bounce_ready(g, n_tokens);
@@ -55140,6 +55304,8 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
                 "ds4: SSD streaming auto cache could not measure routed expert size\n");
         return false;
     }
+    per_expert_bytes = ds4_streaming_cache_resident_expert_bytes(
+        &e->weights, per_expert_bytes);
 
     uint64_t max_model_experts = 0;
     if (!ds4_streaming_cacheable_expert_count(&e->weights,
@@ -55456,6 +55622,9 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e) {
         return false;
     }
     uint64_t max_cache_experts_u64 = 0;
+    const uint64_t cache_per_expert_bytes =
+        ds4_streaming_cache_resident_expert_bytes(&e->weights,
+                                                  per_expert_bytes);
     if (need_expert_bytes &&
         !ds4_streaming_cacheable_expert_count(&e->weights,
                                               &max_cache_experts_u64,
@@ -55546,7 +55715,7 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e) {
                     full_layers);
         }
 
-        if (total_cache_bytes != 0 && per_expert_bytes != 0) {
+        if (total_cache_bytes != 0 && cache_per_expert_bytes != 0) {
             /*
              * The dynamic cache must be large enough for batch prefill too:
              * selected-address prefill can see many unique experts for a
@@ -55554,13 +55723,13 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e) {
              */
             uint64_t min_dynamic_experts =
                 DS4_N_EXPERT != 0 ? (uint64_t)DS4_N_EXPERT : 1u;
-            if (min_dynamic_experts > UINT64_MAX / per_expert_bytes) {
+            if (min_dynamic_experts > UINT64_MAX / cache_per_expert_bytes) {
                 fprintf(stderr,
                         "ds4: SSD streaming full-layer budget overflow\n");
                 return false;
             }
             const uint64_t min_dynamic_bytes =
-                min_dynamic_experts * per_expert_bytes;
+                min_dynamic_experts * cache_per_expert_bytes;
             const uint32_t before_budget_cap = full_layers;
             while (full_layers != 0) {
                 uint64_t bytes = 0;
@@ -57550,10 +57719,19 @@ static int ds4_engine_open_internal(ds4_engine **out,
     if (opt->mtp_path && opt->mtp_path[0] &&
         opt->distributed.role == DS4_DISTRIBUTED_NONE) {
         if (e->ssd_streaming) {
-            fprintf(stderr, "ds4: --ssd-streaming is not compatible with --mtp yet\n");
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
+            const char *experimental =
+                getenv("DS4_ENABLE_EXPERIMENTAL_SSD_DSPARK");
+            if (!e->dspark || !experimental || strcmp(experimental, "1") != 0) {
+                fprintf(stderr,
+                        "ds4: --ssd-streaming with --mtp requires DSpark and "
+                        "DS4_ENABLE_EXPERIMENTAL_SSD_DSPARK=1\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+            fprintf(stderr,
+                    "ds4: experimental SSD-streamed base + DSpark support enabled; "
+                    "support weights use mapped resident-style execution\n");
         }
         model_open(&e->mtp_model, opt->mtp_path, graph_backend, true);
         ds4_dspark_summary dspark = {0};
@@ -57668,7 +57846,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
             ds4_gpu_set_glm_model(
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
 #endif
-            (void)ds4_gpu_set_model_fd(e->model.fd);
+        (void)ds4_gpu_set_model_fd(e->model.fd);
 
             if (engine_install_gpu_placement(e) != 0) {
                 ds4_engine_close(e);
@@ -57704,6 +57882,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
+#ifdef __APPLE__
+        ds4_gpu_set_streaming_expert_cache_layer_count(DS4_N_LAYER);
+#endif
         if (!ds4_engine_configure_streaming_auto_cache(e)) {
             ds4_engine_close(e);
             *out = NULL;
@@ -57739,6 +57920,22 @@ static int ds4_engine_open_internal(ds4_engine **out,
             uint64_t slab_expert_bytes = 0;
             if (ds4_streaming_routed_expert_bytes(&e->weights, &slab_expert_bytes)) {
                 ds4_gpu_set_streaming_expert_cache_expert_bytes(slab_expert_bytes);
+                for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+                    uint64_t gate_expert_bytes = 0;
+                    uint64_t down_expert_bytes = 0;
+                    if (streaming_layer_gate_down_expert_bytes(
+                            &e->weights.layer[il],
+                            &gate_expert_bytes,
+                            &down_expert_bytes) &&
+                        gate_expert_bytes <=
+                            (UINT64_MAX - down_expert_bytes) / 2ull &&
+                        gate_expert_bytes * 2ull + down_expert_bytes ==
+                            slab_expert_bytes) {
+                        ds4_gpu_set_streaming_expert_cache_layout(
+                            gate_expert_bytes, down_expert_bytes);
+                        break;
+                    }
+                }
                 uint32_t routed = 0, boosted = 0;
                 for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
                     const ds4_layer_weights *l = &e->weights.layer[il];
@@ -57984,11 +58181,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
             e->mtp_ready ||
             (e->support_kind == DS4_SUPPORT_DSPARK && e->dspark);
         if (support_model_runtime_ready &&
-            !ds4_gpu_set_model_map_range(e->mtp_model.map,
-                                           e->mtp_model.size,
-                                           e->mtp_model.tensor_data_pos,
-                                           e->mtp_model.size - e->mtp_model.tensor_data_pos,
-                                           e->mtp_model.max_tensor_bytes))
+            !ds4_gpu_set_support_model_map_range(
+                    e->mtp_model.map,
+                    e->mtp_model.size,
+                    e->mtp_model.tensor_data_pos,
+                    e->mtp_model.size - e->mtp_model.tensor_data_pos,
+                    e->mtp_model.max_tensor_bytes))
         {
             fprintf(stderr,
                     "ds4: %s failed to map support model views; aborting startup. "
@@ -58344,6 +58542,9 @@ void ds4_engine_close(ds4_engine *e) {
     weights_free(&e->weights);
     vocab_free(&e->vocab);
     ds4_threads_shutdown();
+#ifndef DS4_NO_GPU
+    if (e->mtp_model.map) (void)ds4_gpu_clear_support_model_map();
+#endif
     if (e->mtp_model.map) model_close(&e->mtp_model);
     model_close(&e->model);
 #ifndef DS4_NO_GPU
@@ -59550,6 +59751,32 @@ int ds4_session_eval_layer_slice(ds4_session *s,
                     g->after_ffn_hc_by_tier[g->active_tier] = tmp;
                 }
                 if (ok) ok = ds4_gpu_end_commands() != 0;
+                if (ok && il + 1 <= layer_end) {
+#ifndef DS4_NO_GPU
+                    const ds4_layer_weights *cur_layer =
+                        &e->weights.layer[il];
+                    if (cur_layer->ffn_gate_exps &&
+                        cur_layer->ffn_up_exps &&
+                        cur_layer->ffn_down_exps) {
+                        const uint64_t cur_gate_row_bytes =
+                            routed_expert_row_bytes(
+                                    cur_layer->ffn_gate_exps);
+                        const uint64_t cur_down_row_bytes =
+                            routed_expert_row_bytes(
+                                    cur_layer->ffn_down_exps);
+                        const uint64_t cur_gate_expert_bytes =
+                            cur_layer->ffn_gate_exps->dim[1] *
+                            cur_gate_row_bytes;
+                        const uint64_t cur_down_expert_bytes =
+                            cur_layer->ffn_down_exps->dim[1] *
+                            cur_down_row_bytes;
+                        metal_graph_decode_speculative_prefetch_next(
+                                &e->model, &e->weights, il,
+                                cur_gate_expert_bytes,
+                                cur_down_expert_bytes);
+                    }
+#endif
+                }
             }
             if (ok && output_logits) {
                 g->streaming_static_decode_map_current = false;
@@ -59656,9 +59883,9 @@ int ds4_session_eval_layer_slice(ds4_session *s,
                 ok = metal_graph_encode_layer_batch(g,
                                                     &e->model,
                                                     &e->weights.layer[il],
-                                                    il,
-                                                    pos0,
-                                                    n_tokens);
+                                                     il,
+                                                     pos0,
+                                                     n_tokens);
             }
             if (ok) ok = ds4_gpu_end_commands() != 0;
         }
@@ -59668,9 +59895,9 @@ int ds4_session_eval_layer_slice(ds4_session *s,
             ok = metal_graph_encode_layer_batch(g,
                                                 &e->model,
                                                 &e->weights.layer[il],
-                                                il,
-                                                pos0,
-                                                n_tokens);
+                                                 il,
+                                                 pos0,
+                                                 n_tokens);
         }
     }
     if (ok && output_logits) {
@@ -65619,7 +65846,7 @@ static bool metal_graph_eval_mixed_prefill_decode(
         }
         if (ok) {
             ok = metal_graph_encode_layer_ffn_batch(
-                    g, model, layer, il, start, prefill_rows, NULL, 0);
+                    g, model, layer, il, start, prefill_rows, NULL, 0, false);
         }
         if (ok) {
             ok = metal_graph_encode_routed_session_batch(

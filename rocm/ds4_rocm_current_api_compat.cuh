@@ -141,6 +141,87 @@ extern "C" void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) 
     (void)bytes;
 }
 
+extern "C" void ds4_gpu_set_streaming_expert_cache_layout(
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    (void)gate_expert_bytes;
+    (void)down_expert_bytes;
+}
+
+extern "C" int ds4_gpu_predecode_iq2_xxs(
+        void *buffer,
+        uint64_t raw_bytes,
+        uint64_t buffer_bytes) {
+    (void)buffer;
+    (void)raw_bytes;
+    (void)buffer_bytes;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_iq2_pair_swiglu(
+        ds4_gpu_tensor *mid,
+        ds4_gpu_tensor *gate_scratch,
+        ds4_gpu_tensor *up_scratch,
+        const ds4_gpu_tensor *const gate_experts[6],
+        const ds4_gpu_tensor *const up_experts[6],
+        const int32_t expert_ids[6],
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t input_dim,
+        uint32_t mid_dim,
+        uint32_t total_experts,
+        uint32_t n_tokens,
+        float clamp,
+        bool predecoded,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)mid; (void)gate_scratch; (void)up_scratch;
+    (void)gate_experts; (void)up_experts; (void)expert_ids;
+    (void)x; (void)selected; (void)weights;
+    (void)input_dim; (void)mid_dim; (void)total_experts; (void)n_tokens;
+    (void)clamp; (void)predecoded; (void)timing;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_q2_k_selected_down(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *const down_experts[6],
+        const ds4_gpu_tensor *rhs,
+        uint32_t input_dim,
+        uint32_t output_dim,
+        uint32_t simdgroups,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)out; (void)down_experts; (void)rhs;
+    (void)input_dim; (void)output_dim; (void)simdgroups; (void)timing;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_attn_out_low_q8_fixed_shape(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *rhs,
+        bool fixed_shape,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)out; (void)weights; (void)rhs; (void)fixed_shape; (void)timing;
+    return 0;
+}
+
+extern "C" int ds4_gpu_test_dense_q8_0_8192x4096(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *weights,
+        const ds4_gpu_tensor *rhs,
+        ds4_gpu_test_metal_timing *timing) {
+    (void)out; (void)weights; (void)rhs; (void)timing;
+    return 0;
+}
+
+extern "C" uint64_t ds4_gpu_stream_expert_cache_resident_bytes_for_expert_size(
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    if (gate_expert_bytes > (UINT64_MAX - down_expert_bytes) / 2ull) return 0;
+    return gate_expert_bytes * 2ull + down_expert_bytes;
+}
+
 extern "C" uint64_t ds4_gpu_recommended_working_set_size(void) {
     size_t free_b = 0;
     size_t total_b = 0;
@@ -212,6 +293,14 @@ extern "C" int ds4_gpu_stream_expert_cache_begin_selected_load(
                                      table->down_offset,
                                      table->gate_expert_bytes,
                                      table->down_expert_bytes);
+}
+
+extern "C" int ds4_gpu_stream_expert_cache_speculative_prefetch_next_layer(
+        const ds4_gpu_stream_expert_table *table,
+        uint32_t                           n_selected) {
+    (void)table;
+    (void)n_selected;
+    return 1;
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(

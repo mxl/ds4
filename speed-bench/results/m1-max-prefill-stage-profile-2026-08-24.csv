@@ -1,0 +1,44 @@
+profile,scope,stage,count,mean_ms,median_ms,min_ms,max_ms,total_ms,notes
+layer,outer,ffn.routed_moe,43,955.967,966.671,881.374,1057.349,41106.589,command-buffer stage profiler
+layer,outer,attn.attention,43,612.907,659.537,465.905,789.715,26355.020,includes compressed attention variants
+layer,outer,attn.output_proj,43,465.421,445.018,375.489,643.614,20013.110,two Q8 projections
+layer,outer,attn.q_path,43,176.831,163.595,143.166,478.179,7603.742,layer 0 includes cold effects
+layer,outer,attn.hc_pre,43,105.974,90.555,62.461,363.615,4556.900,
+layer,outer,ffn.shared_gate_up,43,84.948,81.805,49.631,129.970,3652.765,
+layer,outer,ffn.hc_pre,43,77.103,53.655,21.359,156.017,3315.429,
+layer,outer,attn.compressor_prefill,41,69.123,70.090,16.821,259.272,2834.055,
+layer,outer,attn.hc_post,43,64.477,62.827,23.425,105.753,2772.492,
+layer,outer,ffn.shared_down,43,62.868,53.780,44.509,157.364,2703.335,
+layer,outer,attn.indexer_setup,21,112.507,110.550,61.761,155.723,2362.654,ratio-4 layers
+layer,outer,ffn.router,43,16.287,13.017,5.436,51.976,700.331,
+layer,outer,attn.inv_rope,43,15.375,11.728,8.751,41.343,661.119,
+layer,outer,attn.kv_path,43,6.242,2.640,1.212,46.026,268.414,
+layer,outer,attn.compressor,41,6.247,0.282,0.044,175.775,256.132,
+layer,outer,attn.compressor_refresh,41,3.886,0.936,0.060,60.836,159.329,
+layer,outer,attn.norm,43,3.251,0.583,0.056,49.693,139.814,
+layer,outer,ffn.norm,43,3.121,1.875,0.117,12.296,134.219,
+layer,outer,attn.compressor_commit,41,3.206,1.842,0.416,20.854,131.441,
+layer,outer,ffn.hc_post,86,103.824,36.796,0.096,329.860,8928.890,invalid aggregate: duplicate profile boundary per layer
+moe,inner,gate_up_fused,43,714.641,733.991,417.141,768.129,30729.577,
+moe,inner,down,43,348.286,309.764,271.671,609.530,14976.313,
+moe,inner,sum,43,26.502,14.545,9.183,202.192,1139.565,
+moe,inner,map,43,7.167,6.128,3.402,37.992,308.201,
+moe,inner,gate_up_marker,43,1.044,0.426,0.087,5.749,44.887,near-empty marker after fused stage
+moe,inner,activation_weight,43,0.793,0.269,0.045,7.057,34.099,near-empty marker for fused path
+attn_output,inner,low_proj,43,348.725,360.542,251.780,474.567,14995.184,grouped Q8 low projection
+attn_output,inner,out_proj,43,148.175,144.256,117.449,190.753,6371.517,dense Q8 projection
+flash_attention,static_mixed_nonvec,attention,20,373.385,369.126,358.117,397.638,7467.697,ratio-4 captured calls
+flash_attention,static_mixed_nonvec,mask_fill,20,85.265,85.455,57.713,200.304,1705.292,
+flash_attention,static_mixed_nonvec,block_map,20,12.944,11.857,5.296,36.573,258.876,
+flash_attention,static_mixed_nonvec,copy_raw,20,6.458,6.403,0.995,11.893,129.153,
+flash_attention,static_mixed_nonvec,copy_comp,20,2.186,1.158,0.349,16.306,43.716,
+flash_attention,raw_nonvec,attention,2,345.366,389.037,301.695,389.037,690.732,raw layers
+flash_attention,raw_nonvec,mask_fill,2,117.038,145.737,88.338,145.737,234.075,
+flash_attention,raw_nonvec,block_map,2,39.485,68.609,10.361,68.609,78.970,
+flash_attention,raw_nonvec,copy_raw,2,20.400,38.455,2.345,38.455,40.800,
+q_path,inner,q_b,43,127.710,124.624,90.746,361.788,5491.518,
+q_path,inner,pre_q,43,97.521,92.914,45.265,207.366,4193.397,
+q_path,inner,q_a,43,26.577,21.427,11.329,57.928,1142.830,
+q_path,inner,q_a_norm,43,17.687,13.559,6.563,55.561,760.523,
+q_path,inner,head_norm,43,11.654,11.414,6.769,21.737,501.109,
+q_path,inner,rope,43,1.240,0.318,0.080,6.987,53.306,
